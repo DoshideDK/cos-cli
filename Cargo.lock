@@ -47,6 +47,7 @@ dependencies = [
  "futures",
  "jsonrpc-stdio-server",
  "pico-args",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

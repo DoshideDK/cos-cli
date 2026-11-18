@@ -9,6 +9,9 @@ use tokio::sync::oneshot;
 
 use crate::{App, AppState, JsonInfo};
 
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use std::os::fd::OwnedFd;
+use wayland_client::backend::WaylandError;
 use wayland_client::{Connection, EventQueue};
 
 /// Wraps a `JoinHandle` and checks for panics when dropped.
@@ -163,22 +166,65 @@ struct WaylandThread {
     app_state: AppState,
     connection: Connection,
     request_rx: std::sync::mpsc::Receiver<BackendRequest>,
+    /// eventfd written by the async bridge whenever a request is queued.
+    wake_fd: Arc<OwnedFd>,
 }
 
 impl WaylandThread {
+    /// Event-driven loop: sleeps in poll(2) until the compositor sends
+    /// events or a JSON-RPC request arrives. No periodic wakeups.
     fn run(mut self) {
-        let sleep = std::time::Duration::from_millis(300);
+        if let Err(e) = self.run_loop() {
+            // The connection is gone (compositor exit / protocol error).
+            // Exit so the supervisor can restart us instead of spinning.
+            tracing::error!("Wayland event loop failed: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    fn run_loop(&mut self) -> Result<(), Box<dyn StdError>> {
         loop {
-            // Process any pending commands first (non-blocking check)
             while let Ok(request) = self.request_rx.try_recv() {
                 self.process(request);
             }
 
-            // Blocking roundtrip – safe here because this is a dedicated OS thread
-            let _ = self.event_queue.roundtrip(&mut self.app_state);
-            let _ = self.connection.flush();
+            self.event_queue.dispatch_pending(&mut self.app_state)?;
+            self.connection.flush()?;
 
-            thread::sleep(sleep);
+            // None means events were queued meanwhile: dispatch them first.
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+
+            let (wl_ready, wake_ready) = {
+                let wl_fd = guard.connection_fd();
+                let mut fds = [
+                    PollFd::new(&wl_fd, PollFlags::IN),
+                    PollFd::new(&*self.wake_fd, PollFlags::IN),
+                ];
+                match poll(&mut fds, None) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+                (!fds[0].revents().is_empty(), !fds[1].revents().is_empty())
+            };
+
+            if wl_ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                drop(guard);
+            }
+
+            if wake_ready {
+                // Reset the eventfd counter; requests are drained at loop top.
+                let mut buf = [0u8; 8];
+                let _ = rustix::io::read(&*self.wake_fd, &mut buf);
+            }
         }
     }
 
@@ -595,12 +641,17 @@ pub async fn run(
     // ------------------------------------------------------------------
     // Dedicated OS thread for the synchronous wayland event loop
     // ------------------------------------------------------------------
+    let wake_fd = Arc::new(eventfd(
+        0,
+        EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK,
+    )?);
     let mut watch_rx = app_state.enable_notify();
     let wayland = WaylandThread {
         event_queue,
         app_state,
         connection,
         request_rx: sync_rx,
+        wake_fd: wake_fd.clone(),
     };
     let _wayland_thread = thread::spawn(move || wayland.run());
 
@@ -630,6 +681,8 @@ pub async fn run(
                 tracing::warn!("Wayland thread exited");
                 break;
             }
+            // Wake the wayland thread out of poll(2).
+            let _ = rustix::io::write(&*wake_fd, &1u64.to_ne_bytes());
         }
     }));
 
